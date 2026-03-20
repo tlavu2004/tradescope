@@ -1,7 +1,8 @@
 import { Client } from '@stomp/stompjs';
 import type { IMessage, StompSubscription } from '@stomp/stompjs';
+import type { CandlestickData, Time } from 'lightweight-charts';
 
-type Candle = { time: number; open: number; high: number; low: number; close: number; symbol?: string; volume?: number };
+export type Candle = CandlestickData<Time> & { symbol?: string; volume?: number };
 
 type Listener = (c: Candle) => void;
 
@@ -26,7 +27,7 @@ class SharedWs {
       reconnectDelay: 5000,
       heartbeatIncoming: 4000,
       heartbeatOutgoing: 4000,
-      debug: (str) => {
+      debug: (str: string) => {
         if (this.debug) {
           console.debug('[STOMP]', str);
         }
@@ -41,7 +42,7 @@ class SharedWs {
       onDisconnect: () => {
         console.log('[sharedWs] STOMP disconnected');
       },
-      onStompError: (frame) => {
+      onStompError: (frame: any) => {
         console.error('[sharedWs] STOMP error:', frame.headers['message']);
       },
     });
@@ -144,7 +145,7 @@ class SharedWs {
       const vol = Number.isFinite(Number(volRaw)) ? Number(volRaw) : undefined;
 
       const candle: Candle = {
-        time,
+        time: time as Time,
         open: Number(obj.open),
         high: Number(obj.high),
         low: Number(obj.low),

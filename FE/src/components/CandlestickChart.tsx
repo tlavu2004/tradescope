@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { createChart } from 'lightweight-charts';
-import type { CandlestickData, Time, SeriesMarker } from 'lightweight-charts';
+import type { Time, SeriesMarker } from 'lightweight-charts';
 import { sharedWs } from '../lib/sharedWs';
+import type { Candle } from '../lib/sharedWs';
 import { calculateSMA, calculateEMA } from '../lib/indicators';
 
 interface CandlestickChartProps {
@@ -30,7 +31,7 @@ export const CandlestickChart = ({
   const chartContainerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<ReturnType<typeof createChart> | null>(null);
   const mockIntervalRef = useRef<number | null>(null);
-  const incomingBufferRef = useRef<Array<CandlestickData & { symbol?: string }>>([]);
+  const incomingBufferRef = useRef<Array<Candle>>([]);
 
   const rafIdRef = useRef<number | null>(null);
   const reconnectTimeoutRef = useRef<number | null>(null);
@@ -378,7 +379,7 @@ export const CandlestickChart = ({
     // (mock candle generator removed — chart uses backend + realtime unless `useMockOnly` is enabled)
 
     // start with empty data; do NOT seed mock candles so UI only shows real backend/realtime data
-    const seed: CandlestickData[] = [];
+    const seed: Candle[] = [];
     const volumeSeed: { time: any; value: number; color: string }[] = [];
     candlestickSeries.setData(seed as any);
     volumeSeries.setData(volumeSeed as any);
@@ -390,89 +391,80 @@ export const CandlestickChart = ({
     const MAX_BUFFER = 2000;
 
     // Helpers: sanitization/dedupe utilities used by history fetch and flush
-    const makeAscendingUnique = (arr: CandlestickData[], simulateVolume = false) => {
+    const makeAscendingUnique = (arr: Candle[], simulateVolume = false): Candle[] => {
       // Aggregate candles with same timestamp: keep first open, max high, min low, last close
-      const map = new Map<number, CandlestickData>();
-      for (const candle of arr) {
-        const t = Number((candle as any).time);
-        const existing = map.get(t);
-        if (existing) {
-          // Merge OHLC properly: first open, highest high, lowest low, latest close
-          const newVol = (candle as any).volume;
-          const prevVol = (existing as any).volume || 0;
-          let finalVol = newVol;
+      const map = new Map<number, Candle>();
+      let prevVol = 0;
+      
+      const sorted = [...arr].sort((a, b) => Number(a.time) - Number(b.time));
 
-          if (newVol === undefined) {
-            // If incoming has no volume, either use previous or accumulate if simulating
-            if (simulateVolume) {
-              // Simulate tick volume: smaller random increment to avoid huge spikes
-              finalVol = prevVol + (Math.random() * 0.2 + 0.1);
-            } else {
-              finalVol = prevVol;
-            }
+      for (const candle of sorted) {
+        const t = Number(candle.time);
+        if (isNaN(t)) continue;
+
+        const existing = map.get(t);
+        const newVol = candle.volume;
+        let finalVol = 0;
+
+        if (existing) {
+          if (newVol !== undefined) {
+            finalVol = newVol; 
+          } else {
+            finalVol = existing.volume || 0;
           }
 
           map.set(t, {
             time: t as Time,
-            open: existing.open,  // keep first open
+            open: existing.open,
             high: Math.max(existing.high, candle.high),
             low: Math.min(existing.low, candle.low),
-            close: candle.close,  // use latest close
+            close: candle.close,
             volume: finalVol,
-          } as any);
+          } as Candle);
         } else {
-          // If simulating and this is a new candle without volume, start with seed volume
-          if (simulateVolume && (candle as any).volume === undefined) {
-            (candle as any).volume = Math.random() * 0.2 + 0.1;
+          if (newVol === undefined) {
+            if (simulateVolume) {
+              finalVol = prevVol + (Math.random() * 0.2 + 0.1);
+            } else {
+              finalVol = prevVol;
+            }
+          } else {
+            finalVol = newVol;
           }
-          map.set(t, candle);
+
+          map.set(t, {
+            time: t as Time,
+            open: candle.open,
+            high: candle.high,
+            low: candle.low,
+            close: candle.close,
+            volume: finalVol,
+          } as Candle);
         }
+        prevVol = finalVol;
       }
-      const unique = Array.from(map.values());
-      const sorted = unique.sort((a, b) => Number((a as any).time) - Number((b as any).time));
-      return sorted;
+      return Array.from(map.values());
     };
 
-    const validateCandle = (c: CandlestickData) => {
-      const o = Number((c as any).open);
-      const h = Number((c as any).high);
-      const l = Number((c as any).low);
-      const cl = Number((c as any).close);
+    const validateCandle = (c: Candle) => {
+      const o = Number(c.open);
+      const h = Number(c.high);
+      const l = Number(c.low);
+      const cl = Number(c.close);
       if (![o, h, l, cl].every(Number.isFinite)) return false;
       if (![o, h, l, cl].every((x) => x > -1e6 && x < 1e9)) return false;
       if (h < l) return false;
       return true;
     };
 
-    const sanitizeAndClamp = (arr: CandlestickData[], simulateVolume = false) => {
+    const sanitizeAndClamp = (arr: Candle[], simulateVolume = false): Candle[] => {
       const filtered = arr.filter((c) => validateCandle(c));
-      // FILTER: only keep candles aligned to intervalSeconds (remove off-interval candles)
       const aligned = intervalSeconds > 1
-        ? filtered.filter((c) => {
-          const t = Number((c as any).time);
-          return t % intervalSeconds === 0;
-        })
+        ? filtered.filter((c) => Number(c.time) % intervalSeconds === 0)
         : filtered;
-      // detect duplicates by time
-      const freq = new Map<number, number>();
-      for (const it of aligned) {
-        const t = Number((it as any).time);
-        freq.set(t, (freq.get(t) || 0) + 1);
-      }
-      const duplicates = aligned.filter((c) => (freq.get(Number((c as any).time)) || 0) > 1);
+        
       const cleaned = makeAscendingUnique(aligned, simulateVolume);
       if (cleaned.length > MAX_STORE) cleaned.splice(0, cleaned.length - MAX_STORE);
-      const removedCount = arr.length - cleaned.length;
-      const dupCount = duplicates.length;
-      // only warn if significant removal occurred to avoid noisy logs
-      if (removedCount > 5 || dupCount > 5) {
-        console.info('sanitizeAndClamp removed/merged invalid or duplicate candles', {
-          original: arr.length,
-          kept: cleaned.length,
-          removedCount,
-          dupCount,
-        });
-      }
       return cleaned;
     };
 
@@ -482,7 +474,7 @@ export const CandlestickChart = ({
         const backend = computeBackendRequest(intervalSec, limit);
         const interval = backend.interval;
         const pageSize = backend.pageSize ?? limit;
-        const API_BASE = (import.meta.env.VITE_API_BASE as string) || 'http://localhost:80';
+        const API_BASE = ((import.meta as any).env.VITE_API_BASE as string) || 'http://localhost:80';
         const url = `${API_BASE}/api/v1/candles/recent?symbol=${encodeURIComponent(sym)}&interval=${interval}&pageSize=${pageSize}`;
         const token = localStorage.getItem('accessToken');
         const headers: Record<string, string> = {};
@@ -513,7 +505,7 @@ export const CandlestickChart = ({
           uniqueMap.set(baseTime, c);
         }
 
-        const candles: CandlestickData[] = [];
+        const candles: Candle[] = [];
         for (const [baseTime, c] of uniqueMap.entries()) {
           // bucket historical timestamps to requested interval to ensure alignment
           const bucket = intervalSec && intervalSec > 1 ? Math.floor(baseTime / intervalSec) * intervalSec : baseTime;
@@ -550,9 +542,9 @@ export const CandlestickChart = ({
       if (isUnmounted) return;
       const rawItems = incomingBufferRef.current.splice(0);
       // Only process items that match the expected symbol for this chart instance
-      const items = rawItems.filter((it) => {
+      const items = rawItems.filter((it: any) => {
         try {
-          const s = (it as any).symbol;
+          const s = it.symbol;
           if (!s) return false;
           return String(s).toUpperCase() === expectedSymbol;
         } catch (e) {
@@ -568,70 +560,50 @@ export const CandlestickChart = ({
         return;
       }
 
-      // Keep times as-is since they already have unique millisecond offsets
-      const normalizeTime = (d: CandlestickData) => ({ ...d, time: Number((d as any).time) as Time });
+      const normalizeTime = (d: Candle) => ({ ...d, time: Number((d as any).time) as Time });
       const normalized = items.map(normalizeTime);
 
       const lastSeedTime = seed.length ? Number((seed[seed.length - 1] as any).time) : -Infinity;
+      const hasOlder = normalized.some((it: any) => Number(it.time) < lastSeedTime);
 
-      // treat strictly older items as "older"; equal-time items are treated as updates
-      const hasOlder = normalized.some((it) => Number((it as any).time) < lastSeedTime);
-
-      if (hasOlder || normalized.length > 0) {
-        // Append all new candles without merging, just sort
-        seed.push(...normalized);
-        let out = sanitizeAndClamp(seed, true);
-        seed.length = 0;
-        seed.push(...out);
-
-        // Update latestTimeRef when seed updates
-        if (seed.length > 0) {
-          latestTimeRef.current = seed[seed.length - 1].time as Time;
-          updateButtonPosition();
-        }
-
+      if (hasOlder || items.length > 0) {
         try {
-          candlestickSeries.setData(seed as any);
+          seed.push(...(normalized as any[]));
+          const finalSeed = makeAscendingUnique(seed as any[], true);
 
-          // Update volume histogram with colors matching candle direction
-          const volumeData = seed.map((c: any) => ({
+          if (candlestickSeries) {
+            candlestickSeries.setData(finalSeed as any);
+          }
+
+          const volumeData = finalSeed.map((c: any) => ({
             time: c.time,
             value: c.volume || 0,
-            color: c.close >= c.open ? 'rgba(38, 166, 154, 0.5)' : 'rgba(239, 83, 80, 0.5)',
+            color: (c.close >= c.open) ? 'rgba(38, 166, 154, 0.5)' : 'rgba(239, 83, 80, 0.5)',
           }));
-          volumeSeries.setData(volumeData);
+          if (volumeSeries) {
+            volumeSeries.setData(volumeData);
+          }
 
-          // Update Indicators
-          const smaData = calculateSMA(seed as any, 20);
-          smaSeries.setData(smaData);
+          if (smaSeries) {
+            smaSeries.setData(calculateSMA(finalSeed as any, 20));
+          }
+          if (emaSeries) {
+            emaSeries.setData(calculateEMA(finalSeed as any, 50));
+          }
 
-          const emaData = calculateEMA(seed as any, 50);
-          emaSeries.setData(emaData);
-
+          if (finalSeed.length > 0) {
+            latestTimeRef.current = finalSeed[finalSeed.length - 1].time as Time;
+            updateButtonPosition();
+          }
         } catch (e) {
-          console.warn('setData failed, retrying sanitized', e);
-          const clean = sanitizeAndClamp(seed, true);
-          candlestickSeries.setData(clean as any);
-          // Retry indicators on clean data
-          smaSeries.setData(calculateSMA(clean as any, 20));
-          emaSeries.setData(calculateEMA(clean as any, 50));
+          console.warn('flush update failed', e);
         }
       }
 
       rafIdRef.current = requestAnimationFrame(flush);
-      rafIdRef.current = requestAnimationFrame(flush);
     };
 
     rafIdRef.current = requestAnimationFrame(flush);
-
-    // --- Update Indicators Loop ---
-    // Run periodically or hook into flush? 
-    // For performance, we can update indicators less frequently or just after seed update.
-    // Let's hook into the flush function's "if (hasOlder || normalized.length > 0)" block.
-    // Since we can't easily modify the closure of flush defined above without re-writing it, 
-    // we'll explicitly look for the place where setData is called in the `flush` replacement below.
-    // ACTUAL IMPLEMENTATION: Redefining flush to include indicator updates.
-    // (See next chunk for the redefined flush)
 
     // If websocket never opens, start mock updates
     const startMockUpdates = () => {
@@ -645,7 +617,7 @@ export const CandlestickChart = ({
           const high = +(Math.max(open, lastClose) + Math.random() * 100).toFixed(2);
           const low = +(Math.min(open, lastClose) - Math.random() * 100).toFixed(2);
           const close = +(low + Math.random() * (high - low)).toFixed(2);
-          const candleData: CandlestickData = {
+          const candleData: Candle = {
             time: Math.floor(Date.now() / 1000) as Time,
             open,
             high,
@@ -653,7 +625,9 @@ export const CandlestickChart = ({
             close,
           };
           if (!isUnmounted) {
-            candlestickSeries.update(candleData as any);
+            if (candlestickSeries) {
+              candlestickSeries.update(candleData as any);
+            }
             seed.push(candleData);
             latestTimeRef.current = candleData.time as Time;
             updateButtonPosition();
@@ -705,13 +679,14 @@ export const CandlestickChart = ({
         // (handles cases where backend may send higher-frequency ticks)
         const bucket = intervalSeconds && intervalSeconds > 1 ? Math.floor(rawT / intervalSeconds) * intervalSeconds : rawT;
 
-        const cd: CandlestickData & { symbol?: string } = {
+        const cd: Candle = {
           time: bucket as Time,
-          open: candle.open,
-          high: candle.high,
-          low: candle.low,
-          close: candle.close,
-          symbol: (candle as any).symbol ?? expectedSymbol,
+          open: Number(candle.open),
+          high: Number(candle.high),
+          low: Number(candle.low),
+          close: Number(candle.close),
+          symbol: candle.symbol ?? expectedSymbol,
+          volume: candle.volume,
         };
         // Append incoming candle (dedupe happens in flush via sanitizeAndClamp)
         incomingBufferRef.current.push(cd);
@@ -844,7 +819,7 @@ export const CandlestickChart = ({
       }
 
       try {
-        const API_BASE = (import.meta.env.VITE_API_BASE as string) || 'http://localhost:80';
+        const API_BASE = ((import.meta as any).env.VITE_API_BASE as string) || 'http://localhost:80';
         const resp = await fetch(`${API_BASE}/api/ai/news?symbol=${symbol}&hours=24`);
         if (!resp.ok) return;
         const data = await resp.json();
@@ -871,7 +846,7 @@ export const CandlestickChart = ({
             newsMapRef.current.get(t)?.push(n);
           });
 
-          newsMapRef.current.forEach((items, t) => {
+          newsMapRef.current.forEach((items: any[], t: number) => {
             markers.push({
               time: t as Time,
               position: 'aboveBar',
